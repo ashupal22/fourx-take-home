@@ -2,3 +2,5 @@ ledger.db
 __pycache__/
 .venv/
 .env
+conversations.db
+.pytest_cache/
