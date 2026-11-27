@@ -55,10 +55,7 @@ class Agent:
     # What the clerk can do --------------------------------------------------------------
 
     def send(self, text: str) -> None:
-        # Normally a no-op: every provider needs a call's result right after the call.
-        self._close_open_calls("Not run: the conversation moved on.")
-        self.conv.append({"role": "user", "content": text})
-        self.run()
+        self.run({"role": "user", "content": text})
 
     def approve(self) -> None:
         self.decision = {"approve": True}
@@ -77,8 +74,9 @@ class Agent:
 
     # The loop -------------------------------------------------------------------------
 
-    def run(self) -> None:
-        """Run tools and model calls until the model answers or a post needs the clerk.
+    def run(self, message: dict | None = None) -> None:
+        """Save the clerk's message, if any, then run tools and model calls until the model
+        answers or a post needs the clerk.
 
         While this runs, Ctrl-C only sets self.stop. It never raises in the middle of our
         code (say, halfway through saving a message); the loop checks it at safe points.
@@ -86,6 +84,10 @@ class Agent:
         self.stop.clear()
         previous = signal.signal(signal.SIGINT, lambda *_: self.stop.set())
         try:
+            if message:
+                # Normally a no-op: every provider needs a call's result right after the call.
+                self._close_open_calls("Not run: the conversation moved on.")
+                self.conv.append(message)
             self._loop()
         except Stopped:
             self._close_open_calls("Stopped by the clerk before this ran. Nothing was posted.")
@@ -215,6 +217,38 @@ class Agent:
         )
 
 
+def handle(agent: Agent, line: str) -> bool:
+    """Act on one line from the clerk. Returns False to quit."""
+    command, _, rest = line.partition(" ")
+    if not line:
+        pass
+    elif command == "/quit":
+        return False
+    elif command == "/help":
+        print(HELP)
+    elif command == "/model":
+        try:
+            agent.switch(rest.strip())
+            print(f"  Switched to {agent.conv.provider} ({agent.provider.model}).")
+        except Exception as e:
+            print(f"  {e}")
+    elif command in ("/approve", "/decline"):
+        if not agent.waiting:
+            print("  Nothing is waiting for approval.")
+        elif command == "/approve":
+            agent.approve()
+        else:
+            agent.decline(rest.strip())
+    elif line.startswith("/"):
+        print(f"  Unknown command. {HELP}")
+    elif agent.waiting:
+        print("  A post is waiting for you first:")
+        agent.show_waiting()
+    else:
+        agent.send(line)
+    return True
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -236,39 +270,12 @@ def main() -> None:
 
     while True:
         try:
-            line = input("you> ").strip()
+            if not handle(agent, input("you> ").strip()):
+                break
         except EOFError:
             break
-        except KeyboardInterrupt:
+        except KeyboardInterrupt:  # at the prompt, or between commands: nothing to stop
             print("\n  (nothing is running; /quit to leave)")
-            continue
-        command, _, rest = line.partition(" ")
-        if not line:
-            continue
-        elif command == "/quit":
-            break
-        elif command == "/help":
-            print(HELP)
-        elif command == "/model":
-            try:
-                agent.switch(rest.strip())
-                print(f"  Switched to {conv.provider} ({agent.provider.model}).")
-            except Exception as e:
-                print(f"  {e}")
-        elif command in ("/approve", "/decline"):
-            if not agent.waiting:
-                print("  Nothing is waiting for approval.")
-            elif command == "/approve":
-                agent.approve()
-            else:
-                agent.decline(rest.strip())
-        elif line.startswith("/"):
-            print(f"  Unknown command. {HELP}")
-        elif agent.waiting:
-            print("  A post is waiting for you first:")
-            agent.show_waiting()
-        else:
-            agent.send(line)
 
 
 if __name__ == "__main__":
