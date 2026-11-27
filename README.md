@@ -10,7 +10,7 @@ is in [ASSIGNMENT.md](ASSIGNMENT.md).
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install google-genai groq python-dotenv pytest
-echo "GEMINI_API_KEY=...\nGROQ_API_KEY=..." > .env
+printf "GEMINI_API_KEY=...\nGROQ_API_KEY=...\n" > .env
 python ledger.py reset
 python agent.py --conversation demo        # /model groq, /approve, /decline <reason>, /quit
 pytest -q                                   # harness tests with a fake model, no keys needed
