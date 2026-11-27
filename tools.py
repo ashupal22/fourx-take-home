@@ -73,15 +73,24 @@ class ToolError(Exception):
     """A problem the model should hear about (bad id, blocked vendor...), not a crash."""
 
 
+class AlreadyPosted(ToolError):
+    def __init__(self, invoice: dict, entry: dict):
+        super().__init__(
+            f"Not posted: {invoice['invoice_number']} from {entry['vendor_id']} is already in"
+            f" the ledger as {entry['entry_id']}"
+        )
+        self.entry = entry
+
+
 def _invoice_ids() -> list[str]:
     return sorted(p.stem for p in INVOICES_DIR.glob("invoice-*.json"))
 
 
 def load_invoice(invoice_id: str) -> dict:
-    # Only accept ids we listed ourselves, so the model can't read arbitrary paths.
-    invoice_id = invoice_id.strip().removesuffix(".json")
-    if re.fullmatch(r"\d+", invoice_id):
-        invoice_id = f"invoice-{int(invoice_id):02d}"
+    # Accept "invoice-01", "invoice-1" or "1", but only open files we listed ourselves,
+    # so the model can't make us read an arbitrary path.
+    match = re.fullmatch(r"(?:invoice-?)?(\d+)(?:\.json)?", str(invoice_id).strip().lower())
+    invoice_id = f"invoice-{int(match.group(1)):02d}" if match else str(invoice_id)
     if invoice_id not in _invoice_ids():
         raise ToolError(f"No invoice {invoice_id!r}. Known: {', '.join(_invoice_ids())}")
     return json.loads((INVOICES_DIR / f"{invoice_id}.json").read_text()) | {"invoice_id": invoice_id}
@@ -91,25 +100,9 @@ def load_vendors() -> list[dict]:
     return json.loads(VENDORS_FILE.read_text())
 
 
-def vendor_for_name(name: str) -> dict:
-    matches = [v for v in load_vendors() if v["name"] == name]
-    if len(matches) != 1:
-        raise ToolError(f"Vendor {name!r} is not on the vendor list")
-    return matches[0]
-
-
-def list_invoices() -> list[dict]:
-    return [
-        {
-            "invoice_id": inv["invoice_id"],
-            "invoice_number": inv["invoice_number"],
-            "vendor_name": inv["vendor_name"],
-            "invoice_date": inv["invoice_date"],
-            "currency": inv["currency"],
-            "total": inv["total"],
-        }
-        for inv in map(load_invoice, _invoice_ids())
-    ]
+def list_invoices() -> dict:
+    keys = ("invoice_id", "invoice_number", "vendor_name", "invoice_date", "currency", "total")
+    return {"invoices": [{k: inv[k] for k in keys} for inv in map(load_invoice, _invoice_ids())]}
 
 
 def read_invoice(invoice_id: str) -> dict:
@@ -119,9 +112,9 @@ def read_invoice(invoice_id: str) -> dict:
 
 
 def lookup_vendor(query: str) -> dict:
-    q = query.strip().lower()
+    q = str(query).strip().lower()
     found = [v for v in load_vendors() if q in (v["vendor_id"].lower(), v["name"].lower())]
-    found = found or [v for v in load_vendors() if q in v["name"].lower()]
+    found = found or [v for v in load_vendors() if q and q in v["name"].lower()]
     if not found:
         raise ToolError(f"No vendor matches {query!r}")
     return {"vendors": found}
@@ -131,24 +124,43 @@ def ledger_entries(vendor_id: str | None = None) -> dict:
     return {"entries": ledger.entries(vendor_id=vendor_id) if vendor_id else ledger.entries()}
 
 
-def prepare_post(invoice_id: str) -> dict:
-    """Everything that must be true before a post is even offered for approval.
+READ_TOOLS = {
+    "list_invoices": list_invoices,
+    "read_invoice": read_invoice,
+    "lookup_vendor": lookup_vendor,
+    "ledger_entries": ledger_entries,
+}
 
-    Returns exactly what would be posted. Raises ToolError if it must not be posted.
-    Called when the model asks to post, and again right before posting.
+
+def run_read_tool(name: str, args: dict) -> dict:
+    """Run a tool that changes nothing. Expected problems come back as {"error": ...}."""
+    if name not in READ_TOOLS:
+        return {"error": f"Unknown tool {name!r}"}
+    try:
+        return READ_TOOLS[name](**args)
+    except ToolError as e:
+        return {"error": str(e)}
+
+
+def check_post(invoice_id: str) -> dict:
+    """Everything that must be true before a post is offered to the clerk, and again
+    right before it's posted. Returns exactly what would be posted, built from our files,
+    never from the model's words. Raises ToolError if it must not be posted.
     """
     invoice = load_invoice(invoice_id)
-    vendor = vendor_for_name(invoice["vendor_name"])
+    vendors = [v for v in load_vendors() if v["name"] == invoice["vendor_name"]]
+    if len(vendors) != 1:
+        raise ToolError(f"Not posted: vendor {invoice['vendor_name']!r} is not on the vendor list")
+    vendor = vendors[0]
+    # The ledger comes before the vendor status: if we posted this and then crashed, the
+    # caller needs to see that entry even if the vendor has been blocked since.
+    existing = ledger.entries(vendor_id=vendor["vendor_id"], invoice_number=invoice["invoice_number"])
+    if existing:
+        raise AlreadyPosted(invoice, existing[0])
     if vendor["status"] != "active":
         raise ToolError(
             f"Not posted: vendor {vendor['vendor_id']} ({vendor['name']}) is {vendor['status']}:"
             f" {vendor.get('blocked_reason', 'no reason given')}"
-        )
-    existing = ledger.entries(vendor_id=vendor["vendor_id"], invoice_number=invoice["invoice_number"])
-    if existing:
-        raise ToolError(
-            f"Not posted: {invoice['invoice_number']} from {vendor['vendor_id']} is already in"
-            f" the ledger as {existing[0]['entry_id']}"
         )
     return {
         "invoice_id": invoice["invoice_id"],
@@ -162,8 +174,7 @@ def prepare_post(invoice_id: str) -> dict:
 
 
 def post(details: dict, reference: str) -> str:
-    """Post after approval. `reference` ties the ledger entry back to the tool call."""
-    prepare_post(details["invoice_id"])  # re-check: the ledger may have changed meanwhile
+    """Post what the clerk approved. `reference` ties the ledger entry to the tool call."""
     return ledger.post(
         vendor_id=details["vendor_id"],
         invoice_number=details["invoice_number"],
@@ -172,30 +183,3 @@ def post(details: dict, reference: str) -> str:
         amount=details["amount"],
         reference=reference,
     )
-
-
-def find_post_by_reference(reference: str) -> str | None:
-    """If a post with this reference reached the ledger (e.g. we crashed mid-post), its id."""
-    rows = ledger.entries(reference=reference)
-    return rows[0]["entry_id"] if rows else None
-
-
-READ_TOOLS = {
-    "list_invoices": list_invoices,
-    "read_invoice": read_invoice,
-    "lookup_vendor": lookup_vendor,
-    "ledger_entries": ledger_entries,
-}
-
-
-def run_read_tool(name: str, args: dict) -> dict:
-    """Run a tool that has no side effects. Errors come back as {"error": ...} for the model."""
-    if name not in READ_TOOLS:
-        return {"error": f"Unknown tool {name!r}"}
-    try:
-        result = READ_TOOLS[name](**args)
-    except ToolError as e:
-        return {"error": str(e)}
-    except TypeError as e:  # wrong or missing arguments from the model
-        return {"error": f"Bad arguments for {name}: {e}"}
-    return result if isinstance(result, dict) else {"result": result}

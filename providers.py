@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import time
 import uuid
 
@@ -22,8 +23,8 @@ the clerk to approve. Only say something was posted if the tool result has an en
 post is declined or refused, say so plainly with the reason, and don't retry it unless asked.
 Keep answers short."""
 
-# Gemini 3 wants a thought signature on replayed function calls. Calls made by another
-# provider have none; this is Google's documented placeholder for that case.
+# Gemini 3 and later reject a replayed function call without its thought signature. Calls
+# made by another provider have none; this is Google's documented placeholder for them.
 GEMINI_PLACEHOLDER_SIGNATURE = b"skip_thought_signature_validator"
 
 
@@ -31,16 +32,21 @@ def new_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:12]}"
 
 
-def with_retry(call, is_rate_limit, attempts: int = 4):
-    """Retry on HTTP 429 with a short, growing wait (free tiers rate-limit often)."""
+def with_retry(call, retry_after, attempts: int = 4):
+    """Make the call; on a rate limit (HTTP 429) wait and try again.
+
+    `retry_after(error)` returns None if the error isn't a rate limit, otherwise the
+    provider's suggested wait in seconds (0 if it gave none).
+    """
     for attempt in range(attempts):
         try:
             return call()
         except Exception as e:
-            if not is_rate_limit(e) or attempt == attempts - 1:
+            wait = retry_after(e)
+            if wait is None or attempt == attempts - 1:
                 raise
-            wait = 2 ** (attempt + 1)
-            print(f"  (rate limited, retrying in {wait}s)")
+            wait = min(max(wait, 2 ** (attempt + 1)), 60)
+            print(f"  (rate limited: retrying in {wait:.0f}s, Ctrl-C to stop)")
             time.sleep(wait)
 
 
@@ -53,7 +59,7 @@ class Gemini:
 
         self.types, self.errors = types, errors
         self.client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-        self.model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        self.model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 
     def to_contents(self, messages: list[dict]) -> list:
         t = self.types
@@ -63,26 +69,38 @@ class Gemini:
                 contents.append(t.Content(role="user", parts=[t.Part(text=m["content"])]))
             elif m["role"] == "assistant":
                 parts = [t.Part(text=m["content"])] if m.get("content") else []
-                for call in m.get("tool_calls", []):
+                for i, call in enumerate(m.get("tool_calls", [])):
                     sig = call.get("gemini_signature")
+                    # Gemini signs only the first call of a step; parallel calls after it have none.
+                    if sig:
+                        sig = base64.b64decode(sig)
+                    elif i == 0:
+                        sig = GEMINI_PLACEHOLDER_SIGNATURE
                     parts.append(
                         t.Part(
                             function_call=t.FunctionCall(id=call["id"], name=call["name"], args=call["args"]),
-                            thought_signature=base64.b64decode(sig) if sig else GEMINI_PLACEHOLDER_SIGNATURE,
+                            thought_signature=sig,
                         )
                     )
-                contents.append(t.Content(role="model", parts=parts))
+                if parts:  # an empty reply can't be sent back as a turn with no parts
+                    contents.append(t.Content(role="model", parts=parts))
             elif m["role"] == "tool":
                 part = t.Part(
                     function_response=t.FunctionResponse(id=m["tool_call_id"], name=m["name"], response=m["content"])
                 )
-                # Results for parallel calls go back together in one turn.
+                # Results for parallel calls go back together, in one turn, after all the calls.
                 prev = contents[-1] if contents else None
                 if prev is not None and prev.role == "user" and prev.parts[0].function_response:
                     prev.parts.append(part)
                 else:
                     contents.append(t.Content(role="user", parts=[part]))
         return contents
+
+    def _retry_after(self, e: Exception) -> float | None:
+        if not (isinstance(e, self.errors.APIError) and e.code == 429):
+            return None
+        match = re.search(r"retryDelay\W+(\d+(?:\.\d+)?)s", str(e.details))
+        return float(match.group(1)) if match else 0
 
     def complete(self, messages: list[dict], schemas: list[dict]) -> dict:
         t = self.types
@@ -92,7 +110,9 @@ class Gemini:
                 t.Tool(
                     function_declarations=[
                         t.FunctionDeclaration(
-                            name=s["name"], description=s["description"], parameters_json_schema=s["parameters"]
+                            name=s["name"],
+                            description=s["description"],
+                            parameters_json_schema=s["parameters"] if s["parameters"]["properties"] else None,
                         )
                         for s in schemas
                     ]
@@ -103,9 +123,10 @@ class Gemini:
             lambda: self.client.models.generate_content(
                 model=self.model, contents=self.to_contents(messages), config=config
             ),
-            lambda e: isinstance(e, self.errors.APIError) and e.code == 429,
+            self._retry_after,
         )
-        parts = (response.candidates[0].content.parts or []) if response.candidates and response.candidates[0].content else []
+        candidate = response.candidates[0] if response.candidates else None
+        parts = candidate.content.parts if candidate and candidate.content and candidate.content.parts else []
         text, calls = [], []
         for part in parts:
             if part.function_call:
@@ -134,17 +155,28 @@ class Groq:
         for m in messages:
             if m["role"] == "user":
                 out.append({"role": "user", "content": m["content"]})
-            elif m["role"] == "assistant":
-                msg = {"role": "assistant", "content": m.get("content") or ""}
-                if m.get("tool_calls"):
-                    msg["tool_calls"] = [
+            elif m["role"] == "assistant" and m.get("tool_calls"):
+                out.append({
+                    "role": "assistant",
+                    "content": m.get("content") or "",
+                    "tool_calls": [
                         {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": json.dumps(c["args"])}}
                         for c in m["tool_calls"]
-                    ]
-                out.append(msg)
+                    ],
+                })
+            elif m["role"] == "assistant" and m.get("content"):
+                out.append({"role": "assistant", "content": m["content"]})
             elif m["role"] == "tool":
                 out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": json.dumps(m["content"])})
         return out
+
+    def _retry_after(self, e: Exception) -> float | None:
+        if not isinstance(e, self.groq.RateLimitError):
+            return None
+        try:
+            return float(e.response.headers.get("retry-after", 0))
+        except ValueError:
+            return 0
 
     def complete(self, messages: list[dict], schemas: list[dict]) -> dict:
         response = with_retry(
@@ -153,7 +185,7 @@ class Groq:
                 messages=self.to_messages(messages),
                 tools=[{"type": "function", "function": s} for s in schemas],
             ),
-            lambda e: isinstance(e, self.groq.RateLimitError),
+            self._retry_after,
         )
         msg = response.choices[0].message
         calls = []
@@ -161,8 +193,9 @@ class Groq:
             try:
                 args = json.loads(tc.function.arguments or "{}")
             except json.JSONDecodeError:
-                args = {}  # the tool will report the missing arguments back to the model
-            calls.append({"id": tc.id or new_call_id(), "name": tc.function.name, "args": args})
+                args = None
+            # Bad JSON becomes no arguments; the tool then tells the model what's missing.
+            calls.append({"id": tc.id or new_call_id(), "name": tc.function.name, "args": args if isinstance(args, dict) else {}})
         return {"role": "assistant", "content": msg.content or "", "tool_calls": calls, "provider": self.name}
 
 

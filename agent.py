@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import threading
 
 from dotenv import load_dotenv
@@ -14,66 +15,18 @@ import tools
 from providers import PROVIDERS
 from store import Conversation
 
-MAX_STEPS = 20  # model calls per user message, so a confused model can't loop forever
+MAX_STEPS = 20  # model calls per request, so a confused model can't loop forever
 
 HELP = (
     "Commands: /model gemini|groq, /approve, /decline <reason>, /quit.\n"
     "Press Ctrl-C while the agent is working to stop it."
 )
 
-
-def run_stoppable(fn):
-    """Run fn in a worker thread so Ctrl-C can stop us waiting on it.
-
-    The main thread only waits, so KeyboardInterrupt lands here within 0.1s and is
-    passed up. The abandoned worker (a model call or a read-only tool) finishes in the
-    background and its result is thrown away.
-    """
-    box, done = {}, threading.Event()
-
-    def target():
-        try:
-            box["value"] = fn()
-        except BaseException as e:
-            box["error"] = e
-        finally:
-            done.set()
-
-    threading.Thread(target=target, daemon=True).start()
-    while not done.wait(0.1):
-        pass
-    if "error" in box:
-        raise box["error"]
-    return box["value"]
+STOP_NOTE = "[The clerk pressed stop. Don't carry on with that task unless asked.]"
 
 
-def run_unstoppable(fn):
-    """Run fn to completion even if Ctrl-C is pressed. Returns (value, was_interrupted).
-
-    Used for ledger.post: it writes the entry partway through, so abandoning it would
-    leave us not knowing whether it posted.
-    """
-    box, done, interrupted = {}, threading.Event(), False
-
-    def target():
-        try:
-            box["value"] = fn()
-        except BaseException as e:
-            box["error"] = e
-        finally:
-            done.set()
-
-    threading.Thread(target=target).start()
-    while True:
-        try:
-            if done.wait(0.1):
-                break
-        except KeyboardInterrupt:
-            interrupted = True
-            print("  (a post can't be stopped halfway; finishing it, then stopping)")
-    if "error" in box:
-        raise box["error"]
-    return box["value"], interrupted
+class Stopped(Exception):
+    """The clerk pressed Ctrl-C while the agent was working."""
 
 
 def tool_result(call: dict, content: dict) -> dict:
@@ -88,7 +41,9 @@ class Agent:
     def __init__(self, conv: Conversation, provider_name: str):
         self.conv = conv
         self.provider = None
-        self.pending: tuple[dict, dict] | None = None  # (tool call, what would be posted)
+        self.stop = threading.Event()  # set by Ctrl-C while we're working
+        self.waiting: tuple[dict, dict] | None = None  # (post call, details shown to the clerk)
+        self.decision: dict | None = None  # the clerk's answer to `waiting`
         self.switch(provider_name)
 
     def switch(self, name: str) -> None:
@@ -97,34 +52,70 @@ class Agent:
         self.provider = PROVIDERS[name]()
         self.conv.set_provider(name)
 
+    # What the clerk can do --------------------------------------------------------------
+
+    def send(self, text: str) -> None:
+        # Normally a no-op: every provider needs a call's result right after the call.
+        self._close_open_calls("Not run: the conversation moved on.")
+        self.conv.append({"role": "user", "content": text})
+        self.run()
+
+    def approve(self) -> None:
+        self.decision = {"approve": True}
+        self.run()
+
+    def decline(self, reason: str) -> None:
+        self.decision = {"approve": False, "reason": reason or "no reason given"}
+        self.run()
+
+    def unfinished(self) -> bool:
+        """True if we quit or died mid-turn: open tool calls, or a message with no reply yet."""
+        last = self.conv.messages[-1] if self.conv.messages else {}
+        return bool(self.conv.unanswered_tool_calls()) or (
+            last.get("role") in ("user", "tool") and last.get("content") != STOP_NOTE
+        )
+
     # The loop -------------------------------------------------------------------------
 
     def run(self) -> None:
-        """Run tools and model calls until the model answers or a post needs approval."""
+        """Run tools and model calls until the model answers or a post needs the clerk.
+
+        While this runs, Ctrl-C only sets self.stop. It never raises in the middle of our
+        code (say, halfway through saving a message); the loop checks it at safe points.
+        """
+        self.stop.clear()
+        previous = signal.signal(signal.SIGINT, lambda *_: self.stop.set())
         try:
             self._loop()
-        except KeyboardInterrupt:
-            self._stop()
-        except Exception as e:  # a provider error: keep the conversation, report, carry on
+        except Stopped:
+            self._close_open_calls("Stopped by the clerk before this ran. Nothing was posted.")
+            self.conv.append({"role": "user", "content": STOP_NOTE})
+            print("  Stopped.")
+        except Exception as e:  # a provider error: everything so far is saved, so carry on
             print(f"  Error from {self.conv.provider}: {e}")
-            print("  Your conversation is saved. Try again, or switch with /model.")
+            print("  Your conversation is saved. Send another message, or switch with /model.")
+        finally:
+            signal.signal(signal.SIGINT, previous)
 
     def _loop(self) -> None:
         for _ in range(MAX_STEPS):
             for call in self.conv.unanswered_tool_calls():
-                if call["name"] == tools.POST_TOOL:
-                    if not self._offer_post(call):
-                        return  # waiting for /approve or /decline
-                else:
-                    print(f"  · {call['name']}({', '.join(f'{k}={v}' for k, v in call['args'].items())})")
-                    result = run_stoppable(lambda: tools.run_read_tool(call["name"], call["args"]))
-                    self.conv.append(tool_result(call, result))
+                self._check_stop()
+                try:
+                    result = self._run_tool(call)
+                except Stopped:
+                    raise
+                except Exception as e:  # a bug or I/O error in a tool: tell the model, carry on
+                    result = {"error": f"{type(e).__name__}: {e}"}
+                if result is None:
+                    return  # a post is waiting for /approve or /decline
+                self.conv.append(tool_result(call, result))
 
-            last = self.conv.messages[-1]
-            if last["role"] == "assistant" and not last.get("tool_calls"):
-                return  # the model has answered
+            if self.conv.messages[-1]["role"] == "assistant":
+                return  # the model answered without calling tools: done
 
-            reply = run_stoppable(lambda: self.provider.complete(self.conv.messages, tools.SCHEMAS))
+            self._check_stop()
+            reply = self._wait(lambda: self.provider.complete(self.conv.messages, tools.SCHEMAS))
             self.conv.append(reply)
             if reply["content"]:
                 say(reply["content"])
@@ -132,38 +123,89 @@ class Agent:
                 say("(no reply)")
         print(f"  Stopped after {MAX_STEPS} steps without an answer.")
 
-    def _stop(self) -> None:
-        """Ctrl-C: close every open tool call so the history stays valid for any provider."""
+    def _check_stop(self) -> None:
+        if self.stop.is_set():
+            raise Stopped
+
+    def _wait(self, fn, stoppable: bool = True):
+        """Run fn in a worker thread and wait for it, checking for Ctrl-C every 0.1s.
+
+        If stopped, we stop waiting: the worker (a model call or a read-only tool) finishes
+        in the background and its result is dropped. A post is not stoppable: ledger.post
+        saves the entry partway through, so we always wait for it to say what happened.
+        """
+        box, done = {}, threading.Event()
+
+        def work():
+            try:
+                box["value"] = fn()
+            except Exception as e:
+                box["error"] = e
+            finally:
+                done.set()
+
+        threading.Thread(target=work, daemon=True).start()
+        told = False
+        while not done.wait(0.1):
+            if self.stop.is_set():
+                if stoppable:
+                    raise Stopped
+                if not told:
+                    print("  (finishing the post first: it can't be stopped halfway)")
+                    told = True
+        if "error" in box:
+            raise box["error"]
+        return box["value"]
+
+    def _run_tool(self, call: dict) -> dict | None:
+        if call["name"] == tools.POST_TOOL:
+            return self._post(call)
+        print(f"  · {call['name']}({', '.join(f'{k}={v}' for k, v in call['args'].items())})")
+        return self._wait(lambda: tools.run_read_tool(call["name"], call["args"]))
+
+    def _close_open_calls(self, reason: str) -> None:
+        """Give every unanswered tool call a result, so the history stays valid for any provider."""
         for call in self.conv.unanswered_tool_calls():
-            self.conv.append(tool_result(call, {"error": "Stopped by the clerk before this ran. Nothing was posted."}))
-        self.pending = None
-        self.conv.append({"role": "user", "content": "[The clerk pressed stop. Don't continue that task unless asked.]"})
-        print("  Stopped.")
+            self.conv.append(tool_result(call, {"error": reason}))
+        self.waiting = self.decision = None
 
     # Approval ---------------------------------------------------------------------------
 
-    def _reference(self, call: dict) -> str:
-        return f"{self.conv.name}/{call['id']}"
-
-    def _offer_post(self, call: dict) -> bool:
-        """Check a requested post. Returns False if it's now waiting for the clerk."""
-        entry_id = tools.find_post_by_reference(self._reference(call))
-        if entry_id:  # approved and posted, but we died before saving the result
-            print(f"  Found this post already in the ledger as {entry_id} (recovered after a restart).")
-            self.conv.append(tool_result(call, {"posted": True, "entry_id": entry_id}))
-            return True
+    def _post(self, call: dict) -> dict | None:
+        """Handle a post the model asked for. Returns its result, or None while it waits
+        for the clerk. Runs once when asked, and again once the clerk decides, so the
+        checks are repeated right before posting.
+        """
+        shown, decision = self.waiting, self.decision
+        self.waiting = self.decision = None  # cleared first, so an error below can't leave them stale
+        reference = f"{self.conv.name}/{call['id']}"
         try:
-            details = tools.prepare_post(str(call["args"].get("invoice_id", "")))
+            details = tools.check_post(call["args"].get("invoice_id", ""))
+        except tools.AlreadyPosted as e:
+            if e.entry["reference"] == reference:  # we posted it, then died before saving this
+                print(f"  Already posted as {e.entry['entry_id']} before the program stopped.")
+                return {"posted": True, "entry_id": e.entry["entry_id"]}
+            print(f"  {e}")
+            return {"posted": False, "error": str(e)}
         except tools.ToolError as e:
             print(f"  {e}")
-            self.conv.append(tool_result(call, {"posted": False, "error": str(e)}))
-            return True
-        self.pending = (call, details)
-        self.show_pending()
-        return False
+            return {"posted": False, "error": str(e)}
 
-    def show_pending(self) -> None:
-        _, d = self.pending
+        if decision and shown and shown[0]["id"] == call["id"]:
+            if not decision["approve"]:
+                print("  Declined: not posted.")
+                return {"posted": False, "declined_by_clerk": True, "reason": decision["reason"]}
+            if shown[1] == details:  # post exactly what the clerk saw
+                entry_id = self._wait(lambda: tools.post(details, reference), stoppable=False)
+                print(f"  Posted as {entry_id}.")
+                return {"posted": True, "entry_id": entry_id, "approved_by_clerk": True}
+            print("  The invoice changed since you saw it. Check it again:")
+        self.waiting = (call, details)
+        self.show_waiting()
+        return None
+
+    def show_waiting(self) -> None:
+        _, d = self.waiting
         print(
             "\n  Approval needed: post to the ledger\n"
             f"    vendor    {d['vendor_id']}  {d['vendor_name']}\n"
@@ -172,48 +214,24 @@ class Agent:
             "  Type /approve or /decline <reason>\n"
         )
 
-    def approve(self) -> None:
-        call, details = self.pending
-        self.pending = None
-        try:
-            entry_id, interrupted = run_unstoppable(lambda: tools.post(details, self._reference(call)))
-            result = {"posted": True, "entry_id": entry_id, "approved_by": "clerk"}
-            print(f"  Posted as {entry_id}.")
-        except (tools.ToolError, ValueError) as e:
-            interrupted = False
-            result = {"posted": False, "error": str(e)}
-            print(f"  {e}")
-        self.conv.append(tool_result(call, result))
-        if interrupted:
-            self._stop()
-        else:
-            self.run()
-
-    def decline(self, reason: str) -> None:
-        call, _ = self.pending
-        self.pending = None
-        self.conv.append(
-            tool_result(call, {"posted": False, "declined_by_clerk": True, "reason": reason or "no reason given"})
-        )
-        self.run()
-
 
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--conversation", default="default")
-    parser.add_argument("--model", choices=list(PROVIDERS), help="provider for a new conversation")
+    parser.add_argument("--model", choices=list(PROVIDERS), help="provider to use (default: the conversation's last, or gemini)")
     args = parser.parse_args()
 
     conv = Conversation(args.conversation)
     try:
-        agent = Agent(conv, conv.provider or args.model or "gemini")
+        agent = Agent(conv, args.model or conv.provider or "gemini")
     except Exception as e:  # usually a missing API key
         raise SystemExit(f"Can't start the model: {e}")
     state = "new" if conv.is_new else f"resumed, {len(conv.messages)} messages"
     print(f'Conversation "{conv.name}" ({state}). Model: {conv.provider} ({agent.provider.model}).\n{HELP}\n')
 
-    if conv.unanswered_tool_calls():  # we quit or died mid-turn: pick it up
+    if agent.unfinished():
+        print("  Picking up where we left off.")
         agent.run()
 
     while True:
@@ -224,10 +242,10 @@ def main() -> None:
         except KeyboardInterrupt:
             print("\n  (nothing is running; /quit to leave)")
             continue
+        command, _, rest = line.partition(" ")
         if not line:
             continue
-        command, _, rest = line.partition(" ")
-        if command == "/quit":
+        elif command == "/quit":
             break
         elif command == "/help":
             print(HELP)
@@ -238,7 +256,7 @@ def main() -> None:
             except Exception as e:
                 print(f"  {e}")
         elif command in ("/approve", "/decline"):
-            if not agent.pending:
+            if not agent.waiting:
                 print("  Nothing is waiting for approval.")
             elif command == "/approve":
                 agent.approve()
@@ -246,12 +264,11 @@ def main() -> None:
                 agent.decline(rest.strip())
         elif line.startswith("/"):
             print(f"  Unknown command. {HELP}")
-        elif agent.pending:
+        elif agent.waiting:
             print("  A post is waiting for you first:")
-            agent.show_pending()
+            agent.show_waiting()
         else:
-            conv.append({"role": "user", "content": line})
-            agent.run()
+            agent.send(line)
 
 
 if __name__ == "__main__":
