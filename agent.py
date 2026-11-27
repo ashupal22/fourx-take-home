@@ -206,7 +206,10 @@ def main() -> None:
     args = parser.parse_args()
 
     conv = Conversation(args.conversation)
-    agent = Agent(conv, conv.provider or args.model or "gemini")
+    try:
+        agent = Agent(conv, conv.provider or args.model or "gemini")
+    except Exception as e:  # usually a missing API key
+        raise SystemExit(f"Can't start the model: {e}")
     state = "new" if conv.is_new else f"resumed, {len(conv.messages)} messages"
     print(f'Conversation "{conv.name}" ({state}). Model: {conv.provider} ({agent.provider.model}).\n{HELP}\n')
 
