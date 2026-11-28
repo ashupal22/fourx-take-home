@@ -14,7 +14,7 @@ printf "GEMINI_API_KEY=...\nGROQ_API_KEY=...\n" > .env
 python ledger.py reset
 python agent.py --conversation demo      # /model gemini|groq, /approve, /decline <reason>, /quit
 SLOW_TOOLS=3 python agent.py ...         # each read takes 3s, to try Ctrl-C
-pytest -q                                # 14 tests with a scripted model; no keys needed
+pytest -q                                # 31 tests with a scripted model; no keys needed
 ```
 
 Providers: **Google Gemini** through `google-genai` (`gemini-3.6-flash`) and **Groq** through
@@ -32,61 +32,74 @@ and each tool result when the tool returns. Each conversation's current provider
 Nothing else is saved. A waiting approval is a `post_invoice` call with no result after it,
 so it survives a restart without extra state. Each ledger entry's `reference` is
 `<conversation>/<tool call id>`, which ties the post back to the call that made it.
+`.locks/` holds empty lock files (below).
 
 ## Conversation format and switching providers
 
 History is stored in our own format, not any provider's: `user {content}`,
 `assistant {content, tool_calls: [{id, name, args}]}` and `tool {tool_call_id, name, content}`.
-On every call, the active adapter converts the whole history. For Groq that means
-OpenAI-style `tool_calls` and `role: tool` messages. For Gemini it means `function_call` and
-`function_response` parts, with results for parallel calls grouped into one turn.
+On every call, the active adapter converts the whole history: OpenAI-style `tool_calls` and
+`role: tool` messages for Groq, `function_call` and `function_response` parts for Gemini.
 `/model groq` only changes which adapter runs next, so earlier tool calls and results carry
-over both ways. Gemini 3+ rejects a replayed tool call without its thought signature. We keep
-Gemini's own signatures on its calls, and give calls made by Groq Google's documented
-placeholder signature.
+over both ways. Gemini 3+ rejects a replayed tool call without its thought signature: we keep
+Gemini's own, and give calls made by Groq Google's documented placeholder.
 
-One rule keeps the history valid for both providers: **every tool call gets a result before
-anything else is saved**. That holds when a tool crashes, when the clerk stops the agent,
-and after a restart.
+One rule keeps the history valid for both: **every tool call gets a result before anything
+else is saved**, even when a tool crashes, the clerk stops the agent, or it restarts.
 
 ## Approval
 
 The model can only ask for `post_invoice(invoice_id)`. Our code builds what would be posted
-from the invoice file and `vendors.json`, never from the model's words. It then checks that
-the invoice exists, the vendor is on the list, the ledger has no entry with the same vendor
-and invoice number, and the vendor is **active**. If any check fails, the model gets the
-reason and the clerk is never asked. Otherwise the clerk sees the vendor, number, date and
-amount, and types `/approve` or `/decline <reason>`. The decision goes back through the same
-code, so **the checks run again right before posting**, and only exactly what the clerk saw
-is posted.
+from the invoice file and `vendors.json`, never from the model's words, and refuses, telling
+the model why without asking the clerk, unless:
+
+- the vendor is on the list and **active**;
+- the ledger has no entry from this vendor with the **same invoice number**, compared
+  ignoring case, spaces and punctuation (`BL-88190` = `bl 88190`);
+- the lines add up to the subtotal, and the subtotal plus taxes to the total;
+- the total has at most 2 decimals, the date is a real date, and the number has no line
+  breaks or terminal codes, so the card shows exactly what the ledger will store.
+
+The card shows vendor, number, date, amount and the invoice file, and warns if this vendor
+already has an entry for the same amount. The clerk types `/approve` or `/decline <reason>`.
+On approve, **the checks run again and the post happens under one lock**, so only exactly
+what the clerk saw is posted, and no other window can post the same invoice in between.
 
 ## Stop
 
 While the agent works, Ctrl-C only sets a flag. It never raises `KeyboardInterrupt` in the
-middle of our code, for example halfway through saving a message. Model calls and tools run
-in a worker thread, and the main thread checks the flag every 0.1s. On stop, the worker is
-abandoned (its result is dropped), each open tool call gets a "stopped" result, and a note
-tells the model the clerk stopped it. A post is the exception: `ledger.post` writes the entry
-partway through, so we let it finish, save its result, and then stop.
+middle of our code, say halfway through saving a message. Model calls and tools run in a
+worker thread, and the main thread checks the flag every 0.1s. On stop, the worker is
+abandoned (its result is dropped, and it won't retry), each open tool call gets a "stopped"
+result, and a note tells the model the clerk stopped it. A post is the exception:
+`ledger.post` writes the entry partway through, so we let it finish, save its result, then
+stop. After 20 model calls without an answer, the agent stops the same way.
 
-## Killed at an awkward moment (`kill -9`)
+## Awkward moments
 
-| It dies…                                       | On restart                                          |
-|------------------------------------------------|-----------------------------------------------------|
-| waiting for the model                          | the saved message is sent to the model again        |
-| partway through reading tools                  | finished reads are kept; the rest run again         |
-| waiting for approval                           | the approval is shown again, after re-checking      |
-| after `/approve`, before the ledger saves      | nothing was posted, so the approval is shown again  |
-| after the ledger saves, before `post` returns  | the entry with this call's reference is found and recorded as posted, not posted again |
+| What happens                                            | What the program does                                      |
+|---------------------------------------------------------|------------------------------------------------------------|
+| killed (`kill -9`) waiting for the model                | on restart, the saved message is sent to the model again   |
+| killed partway through reading tools                    | finished reads are kept; the rest run again                |
+| killed waiting for approval                             | the approval is shown again, after re-checking             |
+| killed after `/approve`, before the ledger saves        | nothing was posted, so the approval is shown again         |
+| killed after the ledger saves, before `post` returns    | the entry with this call's reference is found and recorded as posted, not posted again |
+| two windows approve the same invoice at once            | the lock makes the second wait, check again and refuse     |
+| the same conversation is opened in a second window      | the second window refuses to open it                       |
+
+The locks are SQLite locks on empty files, so the OS frees them even after `kill -9`.
 
 ## Not handled / next
 
-- **One process per conversation and ledger.** Two processes approving at the same moment
-  could both pass the duplicate check, because the ledger has no unique constraint. A real
-  ERP needs an idempotency key, or a lock around check-and-post.
-- Vendors are matched on exact name only. There's no GSTIN, bank or PO matching, and no check
-  that lines and taxes add up to the total.
+- **Exactly-once needs the ledger's help.** This ledger has no unique key, so a program
+  other than this agent could still post between our check and our post. A real ERP needs
+  an idempotency key, or a unique constraint on vendor and invoice number.
+- One person approves, recorded in the conversation. A real AP team needs a second approver
+  above a limit, an audit log of who approved what, and matching against purchase orders.
+- Vendors are matched on exact name: no GSTIN or bank details. GST rates and quantity ×
+  price on each line aren't checked.
 - The whole history is sent on every call, with no trimming or summarising.
-- Rate limits (429) and busy servers (5xx) are retried up to 3 times, waiting as long as the provider suggests (at
-  most 60s each). Other API errors are shown, and the clerk can retry or switch providers.
-- The tests use a scripted model. How well a real model words its answers is up to the model.
+- Rate limits (429) and busy servers (5xx) are retried up to 3 times, waiting as long as the
+  provider suggests (at most 60s each). Gemini calls time out after 60s. Other errors are
+  shown, and the clerk can retry or switch providers.
+- The tests use a scripted model. Next: run the 7 cases against the real models on every change.
