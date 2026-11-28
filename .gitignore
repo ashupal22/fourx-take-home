@@ -4,3 +4,4 @@ __pycache__/
 .env
 conversations.db
 .pytest_cache/
+.DS_Store
