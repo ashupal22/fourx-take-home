@@ -120,8 +120,6 @@ def list_invoices() -> dict:
 
 
 def read_invoice(invoice_id: str) -> dict:
-    # SLOW_TOOLS=3 makes each read take 3 seconds, so there's time to press Ctrl-C.
-    time.sleep(float(os.environ.get("SLOW_TOOLS", "0")))
     return load_invoice(invoice_id)
 
 
@@ -150,6 +148,8 @@ def run_read_tool(name: str, args: dict) -> dict:
     """Run a tool that changes nothing. Expected problems come back as {"error": ...}."""
     if name not in READ_TOOLS:
         return {"error": f"Unknown tool {name!r}"}
+    # SLOW_TOOLS=3 makes each read take 3 seconds, so there's time to press Ctrl-C.
+    time.sleep(float(os.environ.get("SLOW_TOOLS", "0")))
     try:
         return READ_TOOLS[name](**args)
     except ToolError as e:
