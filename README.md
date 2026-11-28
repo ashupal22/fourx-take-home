@@ -14,7 +14,7 @@ printf "GEMINI_API_KEY=...\nGROQ_API_KEY=...\n" > .env
 python ledger.py reset
 python agent.py --conversation demo      # /model gemini|groq, /approve, /decline <reason>, /quit
 SLOW_TOOLS=3 python agent.py ...         # each read takes 3s, to try Ctrl-C
-pytest -q                                # 31 tests with a scripted model; no keys needed
+pytest -q                                # 33 tests with a scripted model; no keys needed
 ```
 
 Providers: **Google Gemini** through `google-genai` (`gemini-3.6-flash`) and **Groq** through
@@ -100,6 +100,8 @@ The locks are SQLite locks on empty files, so the OS frees them even after `kill
   price on each line aren't checked.
 - The whole history is sent on every call, with no trimming or summarising.
 - Rate limits (429) and busy servers (5xx) are retried up to 3 times, waiting as long as the
-  provider suggests (at most 60s each). Gemini calls time out after 60s. Other errors are
+  provider suggests. If it asks for more than 60s (Gemini's free tier allows 20 requests a
+  day on `gemini-3.6-flash`), we don't wait. Gemini calls time out after 60s. Errors are
   shown, and the clerk can retry or switch providers.
-- The tests use a scripted model. Next: run the 7 cases against the real models on every change.
+- The tests use a scripted model. The 7 cases also pass on the real models, run through the
+  CLI by hand. Next: run them on the real models on every change.

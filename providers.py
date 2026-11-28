@@ -36,8 +36,10 @@ def with_retry(call, retry_after, stop: threading.Event | None = None, attempts:
     """Make the call; on a rate limit (HTTP 429) or a busy server (5xx) wait and try again.
 
     `retry_after(error)` returns None if the error isn't worth retrying, otherwise the
-    provider's suggested wait in seconds (0 if it gave none). `stop` is set when the clerk
-    presses Ctrl-C: nobody is waiting for the answer any more, so don't try again.
+    provider's suggested wait in seconds (0 if it gave none). If that's over a minute (a
+    daily quota, say), we don't wait: the error is shown and the clerk can switch providers.
+    `stop` is set when the clerk presses Ctrl-C: nobody is waiting for the answer any more,
+    so don't try again.
     """
     stop = stop or threading.Event()
     for attempt in range(attempts):
@@ -45,9 +47,9 @@ def with_retry(call, retry_after, stop: threading.Event | None = None, attempts:
             return call()
         except Exception as e:
             wait = retry_after(e)
-            if wait is None or attempt == attempts - 1 or stop.is_set():
+            if wait is None or wait > 60 or attempt == attempts - 1 or stop.is_set():
                 raise
-            wait = min(max(wait, 2 ** (attempt + 1)), 60)
+            wait = max(wait, 2 ** (attempt + 1))
             print(f"  (provider busy or rate limited: retrying in {wait:.0f}s, Ctrl-C to stop)")
             if stop.wait(wait):
                 raise

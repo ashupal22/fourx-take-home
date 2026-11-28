@@ -102,7 +102,8 @@ class Agent:
             self.conv.append({"role": "user", "content": STOP_NOTE})
             print("  Stopped.")
         except Exception as e:  # a provider error: everything so far is saved, so carry on
-            print(f"  Error from {self.conv.provider}: {e}")
+            # The SDKs' errors have a short .message; str(e) can be the whole response.
+            print(f"  Error from {self.conv.provider}: {getattr(e, 'message', None) or e}")
             print("  Your conversation is saved. Send another message, or switch with /model.")
         finally:
             signal.signal(signal.SIGINT, previous)

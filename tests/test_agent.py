@@ -318,6 +318,33 @@ def test_retries_end_when_the_clerk_stops():
     assert len(tries) == 2
 
 
+def test_a_wait_of_over_a_minute_is_not_retried():
+    tries = []
+
+    def quota():
+        tries.append(1)
+        raise RuntimeError("429 daily quota used up")
+
+    began = time.monotonic()
+    with pytest.raises(RuntimeError):
+        providers.with_retry(quota, lambda e: 58481.0)  # Gemini's free tier: "retry in 16h"
+    assert len(tries) == 1 and time.monotonic() - began < 1
+
+
+def test_a_provider_error_is_shown_short_and_the_conversation_carries_on(sandbox, capsys):
+    from google.genai import errors
+
+    def quota():
+        raise errors.APIError(429, {"error": {"message": "Daily quota used up.", "details": ["x" * 2000]}})
+
+    agent = start(sandbox, "what's on invoice-06?", quota)
+    out = capsys.readouterr().out
+    assert "Error from fake: Daily quota used up." in out and "xxx" not in out
+    FakeModel.script = [answer("Here it is.")]
+    agent.send("try again")
+    assert agent.conv.messages[-1]["content"] == "Here it is."
+
+
 def test_the_groq_sdk_does_not_retry_on_its_own(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "test")
     assert providers.Groq().client.max_retries == 0
