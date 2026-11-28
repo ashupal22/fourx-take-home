@@ -33,9 +33,9 @@ def new_call_id() -> str:
 
 
 def with_retry(call, retry_after, attempts: int = 4):
-    """Make the call; on a rate limit (HTTP 429) wait and try again.
+    """Make the call; on a rate limit (HTTP 429) or a busy server (5xx) wait and try again.
 
-    `retry_after(error)` returns None if the error isn't a rate limit, otherwise the
+    `retry_after(error)` returns None if the error isn't worth retrying, otherwise the
     provider's suggested wait in seconds (0 if it gave none).
     """
     for attempt in range(attempts):
@@ -46,7 +46,7 @@ def with_retry(call, retry_after, attempts: int = 4):
             if wait is None or attempt == attempts - 1:
                 raise
             wait = min(max(wait, 2 ** (attempt + 1)), 60)
-            print(f"  (rate limited: retrying in {wait:.0f}s, Ctrl-C to stop)")
+            print(f"  (provider busy or rate limited: retrying in {wait:.0f}s, Ctrl-C to stop)")
             time.sleep(wait)
 
 
@@ -58,8 +58,11 @@ class Gemini:
         from google.genai import errors, types
 
         self.types, self.errors = types, errors
-        self.client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-        self.model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+        # The SDK waits forever by default; a busy server can hold a request open for minutes.
+        self.client = genai.Client(
+            api_key=os.environ.get("GEMINI_API_KEY"), http_options=types.HttpOptions(timeout=60_000)
+        )
+        self.model = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
 
     def to_contents(self, messages: list[dict]) -> list:
         t = self.types
@@ -97,7 +100,7 @@ class Gemini:
         return contents
 
     def _retry_after(self, e: Exception) -> float | None:
-        if not (isinstance(e, self.errors.APIError) and e.code == 429):
+        if not (isinstance(e, self.errors.APIError) and (e.code == 429 or e.code >= 500)):
             return None
         match = re.search(r"retryDelay\W+(\d+(?:\.\d+)?)s", str(e.details))
         return float(match.group(1)) if match else 0
@@ -171,7 +174,7 @@ class Groq:
         return out
 
     def _retry_after(self, e: Exception) -> float | None:
-        if not isinstance(e, self.groq.RateLimitError):
+        if not isinstance(e, (self.groq.RateLimitError, self.groq.InternalServerError)):
             return None
         try:
             return float(e.response.headers.get("retry-after", 0))

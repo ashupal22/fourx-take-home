@@ -17,7 +17,7 @@ SLOW_TOOLS=3 python agent.py ...         # each read takes 3s, to try Ctrl-C
 pytest -q                                # 14 tests with a scripted model; no keys needed
 ```
 
-Providers: **Google Gemini** through `google-genai` (`gemini-3.8-flash`) and **Groq** through
+Providers: **Google Gemini** through `google-genai` (`gemini-3.6-flash`) and **Groq** through
 `groq` (`openai/gpt-oss-120b`). Change them with `GEMINI_MODEL` / `GROQ_MODEL`.
 
 `agent.py` has the loop, approval, stop and CLI. `tools.py` has the tools and the posting
@@ -87,6 +87,6 @@ partway through, so we let it finish, save its result, and then stop.
 - Vendors are matched on exact name only. There's no GSTIN, bank or PO matching, and no check
   that lines and taxes add up to the total.
 - The whole history is sent on every call, with no trimming or summarising.
-- Rate limits (429) are retried up to 3 times, waiting as long as the provider suggests (at
+- Rate limits (429) and busy servers (5xx) are retried up to 3 times, waiting as long as the provider suggests (at
   most 60s each). Other API errors are shown, and the clerk can retry or switch providers.
 - The tests use a scripted model. How well a real model words its answers is up to the model.
