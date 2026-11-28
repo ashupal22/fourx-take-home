@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 
 import tools
 from providers import PROVIDERS
-from store import Conversation
+from store import Conversation, InUse
 
 MAX_STEPS = 20  # model calls per request, so a confused model can't loop forever
 
@@ -180,28 +180,34 @@ class Agent:
         """
         shown, decision = self.waiting, self.decision
         self.waiting = self.decision = None  # cleared first, so an error below can't leave them stale
+        invoice_id = call["args"].get("invoice_id", "")
         reference = f"{self.conv.name}/{call['id']}"
+        decided = bool(decision and shown and shown[0]["id"] == call["id"])
         try:
-            details = tools.check_post(call["args"].get("invoice_id", ""))
+            if decided and not decision["approve"]:
+                print("  Declined: not posted.")
+                return {"posted": False, "declined_by_clerk": True, "reason": decision["reason"]}
+            if decided:
+                # Checked again and posted under one lock: only exactly what the clerk saw.
+                entry_id = self._wait(
+                    lambda: tools.post_if_unchanged(invoice_id, shown[1], reference), stoppable=False
+                )
+                print(f"  Posted as {entry_id}.")
+                return {"posted": True, "entry_id": entry_id, "approved_by_clerk": True}
+            details = tools.check_post(invoice_id)
+        except tools.Changed as e:
+            print("  The invoice changed since you saw it. Check it again:")
+            details = e.details
         except tools.AlreadyPosted as e:
-            if e.entry["reference"] == reference:  # we posted it, then died before saving this
-                print(f"  Already posted as {e.entry['entry_id']} before the program stopped.")
-                return {"posted": True, "entry_id": e.entry["entry_id"]}
+            mine = [entry for entry in e.entries if entry["reference"] == reference]
+            if mine:  # we posted it, then died before saving this
+                print(f"  Already posted as {mine[0]['entry_id']} before the program stopped.")
+                return {"posted": True, "entry_id": mine[0]["entry_id"]}
             print(f"  {e}")
             return {"posted": False, "error": str(e)}
         except tools.ToolError as e:
             print(f"  {e}")
             return {"posted": False, "error": str(e)}
-
-        if decision and shown and shown[0]["id"] == call["id"]:
-            if not decision["approve"]:
-                print("  Declined: not posted.")
-                return {"posted": False, "declined_by_clerk": True, "reason": decision["reason"]}
-            if shown[1] == details:  # post exactly what the clerk saw
-                entry_id = self._wait(lambda: tools.post(details, reference), stoppable=False)
-                print(f"  Posted as {entry_id}.")
-                return {"posted": True, "entry_id": entry_id, "approved_by_clerk": True}
-            print("  The invoice changed since you saw it. Check it again:")
         self.waiting = (call, details)
         self.show_waiting()
         return None
@@ -256,7 +262,10 @@ def main() -> None:
     parser.add_argument("--model", choices=list(PROVIDERS), help="provider to use (default: the conversation's last, or gemini)")
     args = parser.parse_args()
 
-    conv = Conversation(args.conversation)
+    try:
+        conv = Conversation(args.conversation)
+    except InUse as e:
+        raise SystemExit(str(e))
     try:
         agent = Agent(conv, args.model or conv.provider or "gemini")
     except Exception as e:  # usually a missing API key

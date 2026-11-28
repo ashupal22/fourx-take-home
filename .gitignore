@@ -5,3 +5,4 @@ __pycache__/
 conversations.db
 .pytest_cache/
 .DS_Store
+.locks/

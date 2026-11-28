@@ -6,6 +6,7 @@ sending the process a real SIGINT, the same signal Ctrl-C sends.
 
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -13,13 +14,14 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 import ledger  # noqa: E402
 import providers  # noqa: E402
 import tools  # noqa: E402
 from agent import STOP_NOTE, Agent  # noqa: E402
-from store import Conversation  # noqa: E402
+from store import Conversation, InUse  # noqa: E402
 
 
 def call(name, call_id="c1", **args):
@@ -45,17 +47,26 @@ class FakeModel:
         return reply() if callable(reply) else reply
 
 
+OPEN = []  # conversations this test has open, like windows of the program
+
+
 @pytest.fixture(autouse=True)
 def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(ledger, "DB_PATH", tmp_path / "ledger.db")
     monkeypatch.setitem(providers.PROVIDERS, "fake", FakeModel)
     FakeModel.script, FakeModel.calls = [], 0
-    return tmp_path
+    yield tmp_path
+    while OPEN:
+        OPEN.pop().close()
 
 
 def open_agent(tmp_path, *script):
+    """Start the program on conversation "t", as if any earlier run of it had ended."""
+    while OPEN:
+        OPEN.pop().close()
     FakeModel.script = list(script)
     conv = Conversation("t", tmp_path / "conv.db")
+    OPEN.append(conv)
     return Agent(conv, conv.provider or "fake")
 
 
@@ -140,6 +151,45 @@ def test_entry_from_elsewhere_is_a_duplicate_not_a_recovery(sandbox):
     agent = open_agent(sandbox, answer("Not posted."))
     agent.run()
     assert results(agent)[0]["posted"] is False
+
+
+# Two windows, each a real process: both pass the check, then approve at the same moment.
+RACE = """
+import sys, time
+from pathlib import Path
+db, root, me = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+sys.path.insert(0, root)
+import ledger, tools
+ledger.DB_PATH = db
+shown = tools.check_post("invoice-01")
+(db.parent / me).touch()
+while not all((db.parent / w).exists() for w in "ab"):
+    time.sleep(0.01)
+try:
+    print(tools.post_if_unchanged("invoice-01", shown, me + "/c1"))
+except tools.ToolError as e:
+    print("refused:", e)
+"""
+
+
+def test_two_windows_approving_at_once_post_once(sandbox):
+    windows = [
+        subprocess.Popen([sys.executable, "-c", RACE, str(ledger.DB_PATH), str(ROOT), w],
+                         stdout=subprocess.PIPE, text=True)
+        for w in "ab"
+    ]
+    outputs = [w.communicate(timeout=30)[0] for w in windows]
+    assert len(posted("SGP/26-27/0412")) == 1
+    assert sum(o.startswith("refused: Not posted: SGP/26-27/0412") for o in outputs) == 1
+
+
+def test_a_conversation_opens_in_one_window_only(sandbox):
+    first = Conversation("t", sandbox / "conv.db")
+    with pytest.raises(InUse):
+        Conversation("t", sandbox / "conv.db")
+    Conversation("other", sandbox / "conv.db").close()  # other conversations are fine
+    first.close()
+    Conversation("t", sandbox / "conv.db").close()  # and it's free once the first window closes
 
 
 def test_stop_while_waiting_on_the_model(sandbox):

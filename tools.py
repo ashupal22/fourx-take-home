@@ -11,9 +11,11 @@ import json
 import os
 import re
 import time
+from contextlib import closing
 from pathlib import Path
 
 import ledger
+from store import exclusive_lock
 
 HERE = Path(__file__).parent
 INVOICES_DIR = HERE / "invoices"
@@ -74,12 +76,21 @@ class ToolError(Exception):
 
 
 class AlreadyPosted(ToolError):
-    def __init__(self, invoice: dict, entry: dict):
+    def __init__(self, invoice: dict, entries: list[dict]):
+        first = entries[0]
         super().__init__(
-            f"Not posted: {invoice['invoice_number']} from {entry['vendor_id']} is already in"
-            f" the ledger as {entry['entry_id']}"
+            f"Not posted: {invoice['invoice_number']} from {first['vendor_id']} is already in"
+            f" the ledger as {first['entry_id']}"
         )
-        self.entry = entry
+        self.entries = entries
+
+
+class Changed(ToolError):
+    """The invoice no longer matches what the clerk was shown."""
+
+    def __init__(self, details: dict):
+        super().__init__("Not posted: the invoice changed since the clerk saw it")
+        self.details = details
 
 
 def _invoice_ids() -> list[str]:
@@ -156,7 +167,7 @@ def check_post(invoice_id: str) -> dict:
     # caller needs to see that entry even if the vendor has been blocked since.
     existing = ledger.entries(vendor_id=vendor["vendor_id"], invoice_number=invoice["invoice_number"])
     if existing:
-        raise AlreadyPosted(invoice, existing[0])
+        raise AlreadyPosted(invoice, existing)
     if vendor["status"] != "active":
         raise ToolError(
             f"Not posted: vendor {vendor['vendor_id']} ({vendor['name']}) is {vendor['status']}:"
@@ -171,6 +182,22 @@ def check_post(invoice_id: str) -> dict:
         "currency": invoice["currency"],
         "amount": invoice["total"],
     }
+
+
+def post_if_unchanged(invoice_id: str, shown: dict, reference: str) -> str:
+    """Check again and post, holding the posting lock, so another window can't post the
+    same invoice between our check and our post. Raises Changed if the invoice no longer
+    matches what the clerk saw. Returns the new entry's id.
+    """
+    try:
+        lock = exclusive_lock(ledger.DB_PATH.parent / ".locks" / "ledger.lock", timeout=5)
+    except TimeoutError:
+        raise ToolError("Not posted: another window is posting right now. Try again in a moment.") from None
+    with closing(lock):
+        details = check_post(invoice_id)
+        if details != shown:
+            raise Changed(details)
+        return post(details, reference)
 
 
 def post(details: dict, reference: str) -> str:

@@ -9,10 +9,14 @@ provider-neutral format:
 
 There is no separate "pending approval" record: an assistant tool call with no tool
 result after it *is* the pending work, so it survives a restart for free.
+
+A conversation is open in one window at a time. Two windows would interleave their
+messages and break the history, so the second one is refused.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -20,9 +24,34 @@ from pathlib import Path
 DB_PATH = Path(__file__).with_name("conversations.db")
 
 
+class InUse(Exception):
+    """The conversation is already open in another window."""
+
+
+def exclusive_lock(path: Path, timeout: float) -> sqlite3.Connection:
+    """Lock `path` until the returned connection is closed, waiting up to `timeout` seconds.
+
+    It's an SQLite lock on an empty file, so it works on macOS, Linux and Windows, and the
+    OS releases it if the process dies, even with kill -9. Raises TimeoutError if it's taken.
+    """
+    path.parent.mkdir(exist_ok=True)
+    conn = sqlite3.connect(path, timeout=timeout, isolation_level=None)
+    try:
+        conn.execute("BEGIN EXCLUSIVE")
+    except sqlite3.OperationalError:  # "database is locked"
+        conn.close()
+        raise TimeoutError(f"{path} is locked") from None
+    return conn
+
+
 class Conversation:
     def __init__(self, name: str, db_path: Path = DB_PATH):
         self.name = name
+        key = hashlib.sha256(name.encode()).hexdigest()[:16]
+        try:
+            self.lock = exclusive_lock(db_path.parent / ".locks" / f"conversation-{key}.lock", timeout=0)
+        except TimeoutError:
+            raise InUse(f'Conversation "{name}" is already open in another window.') from None
         self.db = sqlite3.connect(db_path)
         self.db.executescript(
             "CREATE TABLE IF NOT EXISTS conversations ("
@@ -40,6 +69,10 @@ class Conversation:
                 "SELECT data FROM messages WHERE conversation = ? ORDER BY id", (name,)
             )
         ]
+
+    def close(self) -> None:
+        self.db.close()
+        self.lock.close()
 
     def set_provider(self, provider: str) -> None:
         with self.db:
