@@ -12,6 +12,8 @@ import os
 import re
 import time
 from contextlib import closing
+from datetime import date
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import ledger
@@ -78,9 +80,10 @@ class ToolError(Exception):
 class AlreadyPosted(ToolError):
     def __init__(self, invoice: dict, entries: list[dict]):
         first = entries[0]
+        written = "" if first["invoice_number"] == invoice["invoice_number"] else f" (as {first['invoice_number']!r})"
         super().__init__(
             f"Not posted: {invoice['invoice_number']} from {first['vendor_id']} is already in"
-            f" the ledger as {first['entry_id']}"
+            f" the ledger as {first['entry_id']}{written}"
         )
         self.entries = entries
 
@@ -153,6 +156,12 @@ def run_read_tool(name: str, args: dict) -> dict:
         return {"error": str(e)}
 
 
+def number_key(invoice_number: str) -> str:
+    """An invoice number as a person compares it: "BL-88190", "bl 88190" and "BL/88190"
+    are the same invoice."""
+    return re.sub(r"[\W_]", "", str(invoice_number)).casefold()
+
+
 def check_post(invoice_id: str) -> dict:
     """Everything that must be true before a post is offered to the clerk, and again
     right before it's posted. Returns exactly what would be posted, built from our files,
@@ -163,9 +172,10 @@ def check_post(invoice_id: str) -> dict:
     if len(vendors) != 1:
         raise ToolError(f"Not posted: vendor {invoice['vendor_name']!r} is not on the vendor list")
     vendor = vendors[0]
-    # The ledger comes before the vendor status: if we posted this and then crashed, the
-    # caller needs to see that entry even if the vendor has been blocked since.
-    existing = ledger.entries(vendor_id=vendor["vendor_id"], invoice_number=invoice["invoice_number"])
+    # The ledger comes first: if we posted this and then crashed, the caller needs to see
+    # that entry even if the vendor has been blocked or the file has changed since.
+    posted = ledger.entries(vendor_id=vendor["vendor_id"])
+    existing = [e for e in posted if number_key(e["invoice_number"]) == number_key(invoice["invoice_number"])]
     if existing:
         raise AlreadyPosted(invoice, existing)
     if vendor["status"] != "active":
@@ -173,6 +183,7 @@ def check_post(invoice_id: str) -> dict:
             f"Not posted: vendor {vendor['vendor_id']} ({vendor['name']}) is {vendor['status']}:"
             f" {vendor.get('blocked_reason', 'no reason given')}"
         )
+    amount = _check_invoice(invoice)
     return {
         "invoice_id": invoice["invoice_id"],
         "vendor_id": vendor["vendor_id"],
@@ -180,8 +191,56 @@ def check_post(invoice_id: str) -> dict:
         "invoice_number": invoice["invoice_number"],
         "invoice_date": invoice["invoice_date"],
         "currency": invoice["currency"],
-        "amount": invoice["total"],
+        "amount": amount,
+        # Not a reason to refuse, but worth a look: the same invoice under another number?
+        "warnings": [
+            f"{e['invoice_number']!r} ({e['entry_id']}) from this vendor was posted for the same amount"
+            for e in posted
+            if Decimal(e["amount"]) == Decimal(amount)
+        ],
     }
+
+
+def _amount(value, what: str) -> Decimal:
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        amount = None
+    if amount is None or not amount.is_finite() or amount.as_tuple().exponent < -2:
+        raise ToolError(f"Not posted: the {what} {value!r} isn't a plain amount with at most 2 decimals")
+    return amount
+
+
+def _check_invoice(invoice: dict) -> str:
+    """Refuse an invoice the clerk can't be shown exactly, or one that doesn't add up.
+    Returns the total as the ledger will store it (it rounds to 2 decimals), so what the
+    clerk approves is what's posted.
+    """
+    # Vendor text goes on the approval card: no line breaks or terminal control codes.
+    for key in ("invoice_number", "currency"):
+        value = invoice[key]
+        if not (isinstance(value, str) and value.strip() and value.isprintable()):
+            raise ToolError(f"Not posted: the {key.replace('_', ' ')} {value!r} can't be shown safely")
+    when = invoice["invoice_date"]
+    try:
+        is_date = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", when)) and bool(date.fromisoformat(when))
+    except (TypeError, ValueError):
+        is_date = False
+    if not is_date:
+        raise ToolError(f"Not posted: the invoice date {when!r} isn't a date like 2026-10-03")
+
+    total = _amount(invoice["total"], "total")
+    if total <= 0:
+        raise ToolError(f"Not posted: the total {invoice['total']!r} isn't a positive amount")
+    lines = sum(_amount(line["amount"], "line amount") for line in invoice["lines"])
+    taxes = sum(_amount(tax["amount"], "tax amount") for tax in invoice["taxes"])
+    subtotal = _amount(invoice["subtotal"], "subtotal")
+    if lines != subtotal or subtotal + taxes != total:
+        raise ToolError(
+            f"Not posted: the invoice doesn't add up: lines {lines}, subtotal {subtotal},"
+            f" taxes {taxes}, but the total says {total}"
+        )
+    return f"{total:.2f}"
 
 
 def post_if_unchanged(invoice_id: str, shown: dict, reference: str) -> str:

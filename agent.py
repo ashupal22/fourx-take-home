@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import signal
 import threading
 
@@ -33,8 +34,14 @@ def tool_result(call: dict, content: dict) -> dict:
     return {"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": content}
 
 
+def clean(text: str) -> str:
+    """Drop terminal control codes (from the model, or a vendor's text) before printing,
+    so nothing printed can redraw or hide the approval card."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+
+
 def say(text: str) -> None:
-    print("agent> " + text.strip().replace("\n", "\n       "))
+    print("agent> " + clean(text).strip().replace("\n", "\n       "))
 
 
 class Agent:
@@ -162,7 +169,7 @@ class Agent:
     def _run_tool(self, call: dict) -> dict | None:
         if call["name"] == tools.POST_TOOL:
             return self._post(call)
-        print(f"  · {call['name']}({', '.join(f'{k}={v}' for k, v in call['args'].items())})")
+        print(clean(f"  · {call['name']}({', '.join(f'{k}={v}' for k, v in call['args'].items())})"))
         return self._wait(lambda: tools.run_read_tool(call["name"], call["args"]))
 
     def _close_open_calls(self, reason: str) -> None:
@@ -203,10 +210,10 @@ class Agent:
             if mine:  # we posted it, then died before saving this
                 print(f"  Already posted as {mine[0]['entry_id']} before the program stopped.")
                 return {"posted": True, "entry_id": mine[0]["entry_id"]}
-            print(f"  {e}")
+            print(f"  {clean(str(e))}")
             return {"posted": False, "error": str(e)}
         except tools.ToolError as e:
-            print(f"  {e}")
+            print(f"  {clean(str(e))}")
             return {"posted": False, "error": str(e)}
         self.waiting = (call, details)
         self.show_waiting()
@@ -217,9 +224,11 @@ class Agent:
         print(
             "\n  Approval needed: post to the ledger\n"
             f"    vendor    {d['vendor_id']}  {d['vendor_name']}\n"
-            f"    invoice   {d['invoice_number']}  dated {d['invoice_date']}\n"
+            f"    invoice   {d['invoice_number']}  dated {d['invoice_date']}  ({d['invoice_id']})\n"
             f"    amount    {d['currency']} {d['amount']}\n"
-            "  Type /approve or /decline <reason>\n"
+            "    checked   vendor active, not posted before, lines and taxes add up to the total\n"
+            + "".join(f"    WARNING   {w}\n" for w in d["warnings"])
+            + "  Type /approve or /decline <reason>\n"
         )
 
 

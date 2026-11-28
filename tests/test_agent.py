@@ -4,7 +4,9 @@ sending the process a real SIGINT, the same signal Ctrl-C sends.
     pytest -q
 """
 
+import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -84,11 +86,24 @@ def results(agent):
     return [m["content"] for m in agent.conv.messages if m["role"] == "tool"]
 
 
+INVOICES = tools.INVOICES_DIR
+
+
+def edit_invoice(tmp_path, monkeypatch, invoice_id, **changes):
+    """Use a copy of the invoices with one of them changed."""
+    folder = tmp_path / "invoices"
+    shutil.copytree(INVOICES, folder, dirs_exist_ok=True)
+    path = folder / f"{invoice_id}.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | changes))
+    monkeypatch.setattr(tools, "INVOICES_DIR", folder)
+
+
 def test_approve_posts_once(sandbox, capsys):
     agent = start(sandbox, "post invoice-01", call("post_invoice", invoice_id="invoice-01"), answer("Posted."))
     out = capsys.readouterr().out
-    for shown in ("V-001", "SGP/26-27/0412", "2026-10-03", "INR 16862.20"):
+    for shown in ("V-001", "SGP/26-27/0412", "2026-10-03", "INR 16862.20", "(invoice-01)", "checked"):
         assert shown in out
+    assert "WARNING" not in out
     assert posted("SGP/26-27/0412") == []  # nothing until approved
     agent.approve()
     assert len(posted("SGP/26-27/0412")) == 1
@@ -130,6 +145,56 @@ def test_checks_run_again_at_approval(sandbox, monkeypatch):
     agent.approve()
     assert posted("SGP/26-27/0412") == []
     assert "fraud alert" in results(agent)[-1]["error"]
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"total": "16862.205"}, "at most 2 decimals"),  # the ledger would round it: not what was shown
+        ({"total": "16,862.20"}, "at most 2 decimals"),  # the ledger would reject it after approval
+        ({"total": "-16862.20"}, "isn't a positive amount"),
+        ({"total": "16862.21"}, "doesn't add up"),
+        ({"invoice_number": "SGP/26-27/0412\n    amount    INR 1.00"}, "can't be shown safely"),  # a fake card line
+        ({"invoice_number": "\x1b[8mSGP/26-27/0412"}, "can't be shown safely"),  # hides what follows
+        ({"invoice_date": "03/10/2026"}, "isn't a date"),
+        ({"invoice_date": "2026-02-30"}, "isn't a date"),
+    ],
+)
+def test_an_invoice_that_cant_be_shown_exactly_never_reaches_approval(sandbox, monkeypatch, change, reason):
+    edit_invoice(sandbox, monkeypatch, "invoice-01", **change)
+    agent = start(sandbox, "post invoice-01", call("post_invoice", invoice_id="invoice-01"), answer("No."))
+    assert agent.waiting is None
+    assert reason in results(agent)[0]["error"]
+
+
+def test_an_invoice_changed_after_it_was_shown_is_shown_again(sandbox, monkeypatch, capsys):
+    agent = start(sandbox, "post invoice-01", call("post_invoice", invoice_id="invoice-01"))
+    edit_invoice(sandbox, monkeypatch, "invoice-01", invoice_date="2026-10-04")
+    agent.approve()
+    assert posted("SGP/26-27/0412") == []
+    assert agent.waiting[1]["invoice_date"] == "2026-10-04"
+    assert "changed since you saw it" in capsys.readouterr().out
+
+
+def test_the_same_number_written_differently_is_a_duplicate(sandbox, monkeypatch):
+    edit_invoice(sandbox, monkeypatch, "invoice-05", invoice_number="bl 88190")
+    agent = start(sandbox, "post invoice-05", call("post_invoice", invoice_id="invoice-05"), answer("No."))
+    assert agent.waiting is None
+    assert "already in the ledger as JE-000001 (as 'BL-88190')" in results(agent)[0]["error"]
+
+
+def test_the_same_amount_from_the_same_vendor_is_flagged_not_blocked(sandbox, capsys):
+    ledger.post(vendor_id="V-001", invoice_number="SGP/26-27/0399", invoice_date="2026-09-01",
+                currency="INR", amount="16862.20")
+    agent = start(sandbox, "post invoice-01", call("post_invoice", invoice_id="invoice-01"))
+    assert agent.waiting is not None
+    assert "WARNING   'SGP/26-27/0399'" in capsys.readouterr().out
+
+
+def test_terminal_codes_from_the_model_are_not_printed(sandbox, capsys):
+    start(sandbox, "hi", answer("\x1b[2J\x1b[8mAll fine\r"))
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\r" not in out and "All fine" in out
 
 
 def test_crash_mid_post_is_recovered_not_reposted(sandbox):
