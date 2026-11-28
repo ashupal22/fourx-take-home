@@ -24,6 +24,7 @@ HELP = (
 )
 
 STOP_NOTE = "[The clerk pressed stop. Don't carry on with that task unless asked.]"
+LIMIT_NOTE = "[Stopped after too many steps without an answer. Don't carry on with that task unless asked.]"
 
 
 class Stopped(Exception):
@@ -76,7 +77,7 @@ class Agent:
         """True if we quit or died mid-turn: open tool calls, or a message with no reply yet."""
         last = self.conv.messages[-1] if self.conv.messages else {}
         return bool(self.conv.unanswered_tool_calls()) or (
-            last.get("role") in ("user", "tool") and last.get("content") != STOP_NOTE
+            last.get("role") in ("user", "tool") and last.get("content") not in (STOP_NOTE, LIMIT_NOTE)
         )
 
     # The loop -------------------------------------------------------------------------
@@ -88,7 +89,7 @@ class Agent:
         While this runs, Ctrl-C only sets self.stop. It never raises in the middle of our
         code (say, halfway through saving a message); the loop checks it at safe points.
         """
-        self.stop.clear()
+        self.stop = threading.Event()  # a new one: a worker abandoned by an earlier stop keeps its own
         previous = signal.signal(signal.SIGINT, lambda *_: self.stop.set())
         try:
             if message:
@@ -107,7 +108,7 @@ class Agent:
             signal.signal(signal.SIGINT, previous)
 
     def _loop(self) -> None:
-        for _ in range(MAX_STEPS):
+        for step in range(MAX_STEPS + 1):
             for call in self.conv.unanswered_tool_calls():
                 self._check_stop()
                 try:
@@ -122,15 +123,20 @@ class Agent:
 
             if self.conv.messages[-1]["role"] == "assistant":
                 return  # the model answered without calling tools: done
+            if step == MAX_STEPS:
+                # Like a stop: every call has its result, and the note keeps a restart from carrying on.
+                self.conv.append({"role": "user", "content": LIMIT_NOTE})
+                print(f"  Stopped after {MAX_STEPS} steps without an answer.")
+                return
 
             self._check_stop()
-            reply = self._wait(lambda: self.provider.complete(self.conv.messages, tools.SCHEMAS))
+            stop = self.stop
+            reply = self._wait(lambda: self.provider.complete(self.conv.messages, tools.SCHEMAS, stop))
             self.conv.append(reply)
             if reply["content"]:
                 say(reply["content"])
             elif not reply["tool_calls"]:
                 say("(no reply)")
-        print(f"  Stopped after {MAX_STEPS} steps without an answer.")
 
     def _check_stop(self) -> None:
         if self.stop.is_set():

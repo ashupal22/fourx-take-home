@@ -12,7 +12,7 @@ import base64
 import json
 import os
 import re
-import time
+import threading
 import uuid
 
 SYSTEM_PROMPT = """You are an accounts payable assistant for the clerk at Acme Foods.
@@ -32,22 +32,25 @@ def new_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:12]}"
 
 
-def with_retry(call, retry_after, attempts: int = 4):
+def with_retry(call, retry_after, stop: threading.Event | None = None, attempts: int = 4):
     """Make the call; on a rate limit (HTTP 429) or a busy server (5xx) wait and try again.
 
     `retry_after(error)` returns None if the error isn't worth retrying, otherwise the
-    provider's suggested wait in seconds (0 if it gave none).
+    provider's suggested wait in seconds (0 if it gave none). `stop` is set when the clerk
+    presses Ctrl-C: nobody is waiting for the answer any more, so don't try again.
     """
+    stop = stop or threading.Event()
     for attempt in range(attempts):
         try:
             return call()
         except Exception as e:
             wait = retry_after(e)
-            if wait is None or attempt == attempts - 1:
+            if wait is None or attempt == attempts - 1 or stop.is_set():
                 raise
             wait = min(max(wait, 2 ** (attempt + 1)), 60)
             print(f"  (provider busy or rate limited: retrying in {wait:.0f}s, Ctrl-C to stop)")
-            time.sleep(wait)
+            if stop.wait(wait):
+                raise
 
 
 class Gemini:
@@ -105,7 +108,7 @@ class Gemini:
         match = re.search(r"retryDelay\W+(\d+(?:\.\d+)?)s", str(e.details))
         return float(match.group(1)) if match else 0
 
-    def complete(self, messages: list[dict], schemas: list[dict]) -> dict:
+    def complete(self, messages: list[dict], schemas: list[dict], stop: threading.Event | None = None) -> dict:
         t = self.types
         config = t.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
@@ -127,6 +130,7 @@ class Gemini:
                 model=self.model, contents=self.to_contents(messages), config=config
             ),
             self._retry_after,
+            stop,
         )
         candidate = response.candidates[0] if response.candidates else None
         parts = candidate.content.parts if candidate and candidate.content and candidate.content.parts else []
@@ -150,7 +154,8 @@ class Groq:
         import groq
 
         self.groq = groq
-        self.client = groq.Groq(api_key=os.environ.get("GROQ_API_KEY"))
+        # max_retries=0: the SDK would retry twice on its own; with_retry is our one policy.
+        self.client = groq.Groq(api_key=os.environ.get("GROQ_API_KEY"), max_retries=0)
         self.model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
     def to_messages(self, messages: list[dict]) -> list[dict]:
@@ -181,7 +186,7 @@ class Groq:
         except ValueError:
             return 0
 
-    def complete(self, messages: list[dict], schemas: list[dict]) -> dict:
+    def complete(self, messages: list[dict], schemas: list[dict], stop: threading.Event | None = None) -> dict:
         response = with_retry(
             lambda: self.client.chat.completions.create(
                 model=self.model,
@@ -189,6 +194,7 @@ class Groq:
                 tools=[{"type": "function", "function": s} for s in schemas],
             ),
             self._retry_after,
+            stop,
         )
         msg = response.choices[0].message
         calls = []

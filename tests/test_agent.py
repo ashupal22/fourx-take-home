@@ -19,6 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import agent as harness  # noqa: E402
 import ledger  # noqa: E402
 import providers  # noqa: E402
 import tools  # noqa: E402
@@ -43,7 +44,7 @@ class FakeModel:
 
     name, model, script, calls = "fake", "fake-1", [], 0
 
-    def complete(self, messages, schemas):
+    def complete(self, messages, schemas, stop=None):
         FakeModel.calls += 1
         reply = FakeModel.script.pop(0)
         return reply() if callable(reply) else reply
@@ -297,6 +298,41 @@ def test_ctrl_c_during_a_post_finishes_it_then_stops(sandbox, monkeypatch):
     assert results(agent)[-1]["posted"] is True
     assert agent.conv.messages[-1]["content"] == STOP_NOTE
     assert FakeModel.calls == 1  # stopped before asking the model again
+
+
+def test_retries_end_when_the_clerk_stops():
+    tries = []
+
+    def busy():
+        tries.append(1)
+        raise RuntimeError("503 busy")
+
+    stop = threading.Event()
+    threading.Timer(0.3, stop.set).start()  # Ctrl-C during the first wait, which is 2s
+    began = time.monotonic()
+    with pytest.raises(RuntimeError):
+        providers.with_retry(busy, lambda e: 0, stop)
+    assert len(tries) == 1 and time.monotonic() - began < 1
+    with pytest.raises(RuntimeError):  # once stopped, an abandoned call never tries again
+        providers.with_retry(busy, lambda e: 0, stop)
+    assert len(tries) == 2
+
+
+def test_the_groq_sdk_does_not_retry_on_its_own(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    assert providers.Groq().client.max_retries == 0
+
+
+def test_the_step_limit_works_like_a_stop(sandbox, monkeypatch):
+    monkeypatch.setattr(harness, "MAX_STEPS", 3)
+    agent = open_agent(sandbox, *[call("list_invoices", f"l{i}") for i in range(3)])
+    agent.send("loop forever")
+    assert agent.conv.unanswered_tool_calls() == []
+    assert agent.conv.messages[-1]["content"] == harness.LIMIT_NOTE
+    assert not agent.unfinished()  # so a restart doesn't carry on by itself
+    FakeModel.script = [call("list_invoices", "m1"), call("list_invoices", "m2"), answer("Done.")]
+    agent.send("two lookups, then answer")  # answering on the last step is fine
+    assert agent.conv.messages[-1]["content"] == "Done."
 
 
 def test_a_crashing_tool_still_gets_a_result(sandbox, monkeypatch):
